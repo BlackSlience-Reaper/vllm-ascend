@@ -524,12 +524,10 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             )
             spec_config = getattr(self.vllm_config, "speculative_config", None)
             if not (spec_config and getattr(spec_config, "enable_adaptive_verification", False)):
-                # Static graphs retain the native recurrent operator and its
-                # original no-draft decode route. Adaptive graphs use vLLM's
-                # strided operator even for one-token capture/replay rows.
-                spec_decode_mask &= (num_draft_tokens_per_req[: input_batch.num_reqs] > 0) & (
-                    scheduled_tokens == num_draft_tokens_per_req[: input_batch.num_reqs] + 1
-                )
+                # Keep 0-draft decode rows (scheduled_tokens == 1, draft == 0) in
+                # the speculative path so they still apply the previous step's
+                # num_accepted_tokens offset, matching upstream vLLM.
+                spec_decode_mask &= scheduled_tokens == num_draft_tokens_per_req[: input_batch.num_reqs] + 1
             num_decode_draft_tokens_np[: input_batch.num_reqs] = np.where(
                 spec_decode_mask, num_draft_tokens_per_req[: input_batch.num_reqs], -1
             )

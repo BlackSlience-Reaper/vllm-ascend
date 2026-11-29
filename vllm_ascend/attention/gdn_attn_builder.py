@@ -604,11 +604,18 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             actual_seq_lengths_buffer = self.spec_actual_seq_lengths
         spec_num_rows = attn_metadata.spec_query_start_loc.size(0) - 1
 
+        num_spec_decode_tokens = getattr(attn_metadata, "num_spec_decode_tokens", None)
+        has_short_spec_query = (
+            attn_metadata.num_spec_decodes > 0
+            and num_spec_decode_tokens is not None
+            and num_spec_decode_tokens < attn_metadata.num_spec_decodes * (self.num_spec + 1)
+        )
         use_upstream_recurrent = False
         if self._USE_COMMON_KERNEL_METADATA and self.speculative_config:
-            if getattr(self.speculative_config, "enable_adaptive_verification", False):
-                # Variable query lengths must retain the previous accepted
-                # state offset on every supported adaptive backend.
+            if getattr(self.speculative_config, "enable_adaptive_verification", False) or has_short_spec_query:
+                # Variable or shorter-than-full spec queries (including 0-draft
+                # decode rows with query_len == 1) may carry accepted_prev > query_len,
+                # which exceeds the native packed-index API bound.
                 use_upstream_recurrent = True
             else:
                 # Fixed-length verification only opts into the workaround
@@ -622,7 +629,7 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
             use_upstream_conv=bool(
                 self._USE_COMMON_KERNEL_METADATA
                 and self.speculative_config
-                and getattr(self.speculative_config, "enable_adaptive_verification", False)
+                and (getattr(self.speculative_config, "enable_adaptive_verification", False) or has_short_spec_query)
             ),
             spec_causal_conv1d=GDNSpecCausalConv1dMetadata(
                 query_start_loc=attn_metadata.spec_query_start_loc,
@@ -987,14 +994,8 @@ class AscendGDNAttentionMetadataBuilder(GDNAttentionMetadataBuilder):
         else:
             num_reqs = num_decode_draft_tokens_cpu.numel()
             spec_sequence_masks_cpu = self.spec_sequence_masks_cpu[:num_reqs]
-            # Zero-draft adaptive rows still need the previous accepted state.
+            # Zero-draft decode rows still need the previous accepted state offset.
             torch.ge(num_decode_draft_tokens_cpu, 0, out=spec_sequence_masks_cpu)
-            adaptive = bool(
-                self.speculative_config and getattr(self.speculative_config, "enable_adaptive_verification", False)
-            )
-            if not adaptive and not torch.any(num_decode_draft_tokens_cpu > 0).item():
-                # Static graphs retain the native no-draft decode route.
-                spec_sequence_masks_cpu.zero_()
             num_spec_decodes = int(spec_sequence_masks_cpu.sum())
             if num_spec_decodes == 0:
                 spec_sequence_masks = None

@@ -544,7 +544,7 @@ def test_gdn_block_table_reuse_requires_non_pcp_builder(builder_cls, pcp_size):
 
 @pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
 @pytest.mark.parametrize("full_graph", [False, True])
-def test_zero_draft_static_decode_uses_non_spec_route(builder_cls, full_graph):
+def test_zero_draft_static_decode_preserves_spec_accepted_offset(builder_cls, full_graph):
     config = _make_vllm_config(
         num_speculative_tokens=3,
         cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY if full_graph else CUDAGraphMode.NONE,
@@ -553,10 +553,32 @@ def test_zero_draft_static_decode_uses_non_spec_route(builder_cls, full_graph):
     builder = builder_cls(spec, ["layer0"], config, torch.device("cpu"))
     common = create_common_attn_metadata(BatchSpec([24, 48], [1, 1]), 16, torch.device("cpu"))
     common.block_table_tensor = torch.arange(8, dtype=torch.int32).view(2, 4) + 100
-    metadata = builder.build(0, common, torch.tensor([3, 2], dtype=torch.int32), torch.zeros(2, dtype=torch.int32))
-    assert metadata.num_spec_decodes == 0
-    assert metadata.spec_decode_metadata is None
-    assert metadata.non_spec_decode_metadata is not None
+    accepted = torch.tensor([3, 2], dtype=torch.int32)
+    metadata = builder.build(0, common, accepted, torch.zeros(2, dtype=torch.int32))
+    assert metadata.num_spec_decodes == 2
+    assert metadata.num_decodes == 0
+    assert metadata.non_spec_decode_metadata is None
+    assert metadata.spec_decode_metadata is not None
+    assert metadata.spec_decode_metadata.use_upstream_recurrent is True
+    assert metadata.spec_decode_metadata.use_upstream_conv is True
+    assert metadata.num_accepted_tokens[:2].tolist() == [3, 2]
+
+
+@pytest.mark.parametrize("builder_cls", [AscendGDNAttentionMetadataBuilder, AscendGDNHostMetadataBuilder])
+def test_mixed_zero_draft_and_full_draft_decode_stays_spec_without_crash(builder_cls):
+    config = _make_vllm_config(num_speculative_tokens=3, cudagraph_mode=CUDAGraphMode.NONE)
+    spec = MambaSpec(block_size=16, shapes=((1,), (1,)), dtypes=(torch.float32,), num_speculative_blocks=3)
+    builder = builder_cls(spec, ["layer0"], config, torch.device("cpu"))
+    common = create_common_attn_metadata(BatchSpec([24, 48], [1, 4]), 16, torch.device("cpu"))
+    common.block_table_tensor = torch.arange(8, dtype=torch.int32).view(2, 4) + 100
+    accepted = torch.tensor([2, 1], dtype=torch.int32)
+    metadata = builder.build(0, common, accepted, torch.tensor([0, 3], dtype=torch.int32))
+    assert metadata.num_spec_decodes == 2
+    assert metadata.num_decodes == 0
+    assert metadata.spec_decode_metadata is not None
+    assert metadata.spec_decode_metadata.use_upstream_recurrent is True
+    assert metadata.spec_decode_metadata.use_upstream_conv is True
+    assert metadata.num_accepted_tokens[:2].tolist() == [2, 1]
 
 
 def test_mixed_prefill_sentinels_do_not_cancel_live_drafts():
@@ -1719,14 +1741,17 @@ def test_static_capture_keeps_native_recurrent_route(builder_cls, query_len):
     )
     common = create_common_attn_metadata(BatchSpec([64, 64], [query_len, query_len]), 16, torch.device("cpu"))
     metadata = builder.build_for_cudagraph_capture(common)
+    assert metadata.num_spec_decodes == 2
+    assert metadata.num_decodes == 0
+    assert metadata.spec_decode_metadata is not None
     if query_len == 1:
-        assert metadata.num_spec_decodes == 0
-        assert metadata.num_decodes == 2
-        assert metadata.spec_decode_metadata is None
+        # 1-token capture under spec decode must match runtime 0-draft replay
+        # and use upstream strided kernels so accepted_prev > 1 is supported.
+        assert metadata.spec_decode_metadata.use_upstream_recurrent is True
+        assert metadata.spec_decode_metadata.use_upstream_conv is True
     else:
-        assert metadata.num_spec_decodes == 2
-        assert metadata.num_decodes == 0
         assert not metadata.spec_decode_metadata.use_upstream_recurrent
+        assert not metadata.spec_decode_metadata.use_upstream_conv
 
 
 def test_spec_conv1d_args_use_device_cache_and_accepted_tokens():
